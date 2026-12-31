@@ -96,6 +96,22 @@ CAP_FIJO = {"ia": "IA", "ia_a": "IA_A", "python": "Python", "termux": "Termux", 
 
 _c = {}
 
+def _load_unpack():
+    if os.environ.get("IA_A_W8") != "1":
+        return None
+    try:
+        import ctypes
+        fn = ctypes.CDLL(os.path.join(DIR, "_lonk_w8.so")).lonk_unpack_v1
+        fn.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_size_t] * 2
+        fn.restype = None
+        return fn
+    except (ImportError, OSError, AttributeError):
+        return None
+
+
+_unpack = _load_unpack()
+
+
 class Wq8:
     """Matriz int8 en RAM; se dequantiza solo al usarse (modo RAM bajo)."""
     _lruc = []
@@ -138,7 +154,15 @@ class Wq8:
             Wq8._lruc.pop(0)
         return arr if dtype is None else arr.astype(dtype)
 
+    def _supported(self):
+        q, s = self._q, self._s
+        return (q.ndim == 2 and q.size > 0 and q.dtype == np.int8 and q.flags.c_contiguous
+                and s.shape == (q.shape[0],) and s.dtype == np.float32
+                and s.flags.c_contiguous and s.flags.aligned)
+
     def __getitem__(self, i):
+        if _unpack is not None and self._supported() and isinstance(i, list):
+            return self._q[i] * self._s[i, None]
         return np.asarray(self)[i]
 
 def _dequantizar_npz(ruta):
@@ -240,7 +264,30 @@ def _rms(P, n, x):
     v = (x * x).mean(-1, keepdims=True)
     return x / np.sqrt(v + 1e-5) * P[n + ".weight"]
 
-def _lin(P, n, x): return x @ P[n + ".weight"].T + P[n + ".bias"]
+def _project(x, w):
+    if (_unpack is None or not isinstance(w, Wq8) or not w._supported()
+            or x.ndim not in (1, 2) or x.dtype != np.float32
+            or x.shape[-1] != w.shape[1]):
+        return x @ w.T
+
+    # 192 divides both 576 and 1536. Keep only one unpacked panel alive.
+    n, k = w.shape
+    # Small or uneven GEMM shapes can switch BLAS reduction order when tiled.
+    tile = 192
+    if x.ndim == 2 and (1 < x.shape[0] < 8 or n % tile):
+        tile = n
+    panel = np.empty((min(tile, n), k), np.float32)
+    out = np.empty((*x.shape[:-1], n), np.float32)
+    q, scales, dst = w._q.ctypes.data, w._s.ctypes.data, panel.ctypes.data
+    for start in range(0, n, tile):
+        count = min(tile, n - start)
+        _unpack(q + start * k, scales + start * w._s.itemsize, dst, count, k)
+        np.matmul(x, panel[:count].T, out=out[..., start:start + count])
+    return out
+
+
+def _lin(P, n, x):
+    return _project(x, P[n + ".weight"]) + P[n + ".bias"]
 
 def _rope_tab(T, dh):
     f = 1.0 / (10000.0 ** (np.arange(0, dh, 2, np.float32) / dh))
@@ -296,7 +343,7 @@ def decodificar(mem, ids):
         x = x + _att(P, n + ".sa", y, y, cf, cos, sin, causal=True)
         x = x + _att(P, n + ".ca", _rms(P, n + ".n2", x), mem, cf, cos, sin, rope=False)
         x = x + _ff(P, n + ".ff", _rms(P, n + ".n3", x))
-    return _rms(P, "na", x)[-1] @ P["ea.weight"].T
+    return _project(_rms(P, "na", x)[-1], P["ea.weight"])
 
 # ======================= correccion de ortografia =======================
 def lev(a, b):

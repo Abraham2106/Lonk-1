@@ -6,3 +6,4 @@ lonk1/charlas_autorizadas.jsonl
 lonk1/datos_comunidad/
 *.ckpt
 *.pt
+/IA_A/_lonk_w8.so
