@@ -264,11 +264,31 @@ def _rms(P, n, x):
     v = (x * x).mean(-1, keepdims=True)
     return x / np.sqrt(v + 1e-5) * P[n + ".weight"]
 
-def _project(x, w):
+_kernel = None
+_fast = False
+if RAM_BAJO and _unpack is not None and os.environ.get("IA_A_CPU") == "fused":
+    try:
+        if __package__:
+            from .cpu_lab import Kernel, Decoder
+        else:
+            from cpu_lab import Kernel, Decoder
+        candidate = Kernel("fused")
+        if candidate.isa:
+            _kernel, _fast = candidate, True
+    except (ImportError, OSError, AttributeError):
+        pass  # A library built with w8.c alone still supports W8AFP32.
+
+
+def _project(x, w, prepared=None):
     if (_unpack is None or not isinstance(w, Wq8) or not w._supported()
             or x.ndim not in (1, 2) or x.dtype != np.float32
             or x.shape[-1] != w.shape[1]):
         return x @ w.T
+
+    if _kernel is not None:
+        result = _kernel.project(x, w, prepared)
+        if result is not None:
+            return result
 
     # 192 divides both 576 and 1536. Keep only one unpacked panel alive.
     n, k = w.shape
@@ -286,8 +306,8 @@ def _project(x, w):
     return out
 
 
-def _lin(P, n, x):
-    return _project(x, P[n + ".weight"]) + P[n + ".bias"]
+def _lin(P, n, x, prepared=None):
+    return _project(x, P[n + ".weight"], prepared) + P[n + ".bias"]
 
 def _rope_tab(T, dh):
     f = 1.0 / (10000.0 ** (np.arange(0, dh, 2, np.float32) / dh))
@@ -299,10 +319,13 @@ def _rope(x, cos, sin):
     x1, x2 = x[..., :d2], x[..., d2:]
     return np.concatenate([x1 * cos - x2 * sin, x1 * sin + x2 * cos], -1)
 
-def _att(P, n, x, mem, cf, cos, sin, causal=False, rope=True):
+def _att(P, n, x, mem, cf, cos, sin, causal=False, rope=True, projected=None):
     H, KV, dh = cf["h"], cf["kv_h"], cf["d"] // cf["h"]
-    q = _lin(P, n + ".q", x).reshape(x.shape[0], H, dh).transpose(1, 0, 2)
-    k, v = np.split(_lin(P, n + ".kv", mem), 2, -1)
+    prepared = [] if x is mem and _kernel is not None else None
+    q = _lin(P, n + ".q", x, prepared).reshape(x.shape[0], H, dh).transpose(1, 0, 2)
+    if projected is None:
+        projected = _lin(P, n + ".kv", mem, prepared)
+    k, v = np.split(projected, 2, -1)
     S = k.shape[0]
     k = k.reshape(S, KV, dh).transpose(1, 0, 2)
     v = v.reshape(S, KV, dh).transpose(1, 0, 2)
@@ -318,7 +341,9 @@ def _att(P, n, x, mem, cf, cos, sin, causal=False, rope=True):
     return _lin(P, n + ".o", y)
 
 def _ff(P, n, x):
-    a = _lin(P, n + ".gate", x); u = _lin(P, n + ".up", x)
+    prepared = [] if _kernel is not None else None
+    a = _lin(P, n + ".gate", x, prepared)
+    u = _lin(P, n + ".up", x, prepared)
     s = u * (a / (1 + np.exp(-a)))            # silu(a) * up
     return _lin(P, n + ".down", s)
 
@@ -333,7 +358,7 @@ def codificar(ids):
         x = x + _ff(P, n + ".ff", _rms(P, n + ".n2", x))
     return _rms(P, "nq", x)
 
-def decodificar(mem, ids):
+def decodificar(mem, ids, cross=None):
     c = cargar(); P, cf = c["P"], c["cfg"]
     x = P["ea.weight"][ids]
     cos, sin = _rope_tab(len(ids), cf["d"] // cf["h"])
@@ -341,7 +366,8 @@ def decodificar(mem, ids):
         n = f"dec.{i}"
         y = _rms(P, n + ".n1", x)
         x = x + _att(P, n + ".sa", y, y, cf, cos, sin, causal=True)
-        x = x + _att(P, n + ".ca", _rms(P, n + ".n2", x), mem, cf, cos, sin, rope=False)
+        x = x + _att(P, n + ".ca", _rms(P, n + ".n2", x), mem, cf, cos, sin, rope=False,
+                     projected=None if cross is None else cross[n + ".ca"])
         x = x + _ff(P, n + ".ff", _rms(P, n + ".n3", x))
     return _project(_rms(P, "na", x)[-1], P["ea.weight"])
 
@@ -669,14 +695,24 @@ ACKS = ["¡Buena respuesta, gracias por contarme!", "Interesante lo tuyo. Apunta
         "Anotado con gusto. ¿Te cuento un dato o seguimos tú y yo con lo que quieras?"]
 
 # ======================= generacion con muestreo y deliberacion =======================
-def generar(words, evitar=(), temp=0.85, topk=10, maxgen=None):
-    c = cargar(); cfg = c["cfg"]
+def _new_decoder(words, capacity):
+    c = cargar()
     mem = codificar(c["tq"].codificar(words)[:MAXQ] or [3])
+    return Decoder(sys.modules[__name__], mem, capacity)
+
+
+def generar(words, evitar=(), temp=0.85, topk=10, maxgen=None, *, _decoder=None):
+    c = cargar(); cfg = c["cfg"]
+    if _fast and _decoder is None:
+        _decoder = _new_decoder(words, maxgen or MAXGEN)
+    if _decoder is None:
+        mem = codificar(c["tq"].codificar(words)[:MAXQ] or [3])
     ids = [1]
     lp = []
     limite = maxgen or MAXGEN
     for _ in range(limite):
-        z = decodificar(mem, ids).astype(np.float64)
+        raw = decodificar(mem, ids) if _decoder is None else _decoder.step(ids)
+        z = raw.astype(np.float64)
         z[[0, 1, 3]] = -1e9
         for tk in set(ids[1:]):
             z[tk] = z[tk] - 1.4 if z[tk] > 0 else z[tk] * 1.4
@@ -708,9 +744,10 @@ def _puntua(cand, conf, words, evitar):
 def deliberar(words, evitar=()):
     """Piensa antes de responder: genera varios candidatos y elige el mejor."""
     cands = []
+    shared = _new_decoder(words, MAXGEN) if _fast else None
     for t, k in ((0.35, 6), (0.55, 8), (0.75, 10), (0.95, 12)):
         try:
-            txt, conf = generar(words, evitar=evitar, temp=t, topk=k)
+            txt, conf = generar(words, evitar=evitar, temp=t, topk=k, _decoder=shared)
             cands.append((txt, conf))
         except Exception:
             pass

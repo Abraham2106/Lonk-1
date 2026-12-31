@@ -1,0 +1,18 @@
+test_fallback (test_w8.TestW8.test_fallback) ... ok
+test_panels (test_w8.TestW8.test_panels) ... ok
+test_real_logits (test_w8.TestW8.test_real_logits) ... /workspace/Lonk-1/IA_A/IA_A.py:203: ResourceWarning: unclosed file <_io.TextIOWrapper name='/workspace/Lonk-1/IA_A/IA_A.json' mode='r' encoding='utf-8'>
+  m = json.load(open(os.path.join(DIR, "IA_A.json"), encoding="utf-8"))
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/workspace/Lonk-1/IA_A/IA_A.py:257: ResourceWarning: unclosed file <_io.TextIOWrapper name='/workspace/Lonk-1/IA_A/pools.json' mode='r' encoding='utf-8'>
+  try: pools.update(json.load(open(ruta_p, encoding="utf-8")))
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+test_cache (test_cpu.TestCPU.test_cache) ... ok
+test_fallback (test_cpu.TestCPU.test_fallback) ... ok
+test_fused (test_cpu.TestCPU.test_fused) ... ok
+test_integer_reference (test_cpu.TestCPU.test_integer_reference) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 29.647s
+
+OK
