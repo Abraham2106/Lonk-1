@@ -115,3 +115,68 @@ class Decoder:
             x = x + e._ff(p, name+'.ff', e._rms(p, name+'.n3', x))
         self.length += 1
         return e._project(e._rms(p, 'na', x)[-1], p['ea.weight'])
+
+
+class NativeDecoder(Decoder):
+    """Same prefill as Decoder, native single-token layers and contiguous KV."""
+    def __init__(self, engine, mem, capacity):
+        lib = engine._kernel.lib
+        self.layer = lib.lonk_layer_v1
+        self.layer.argtypes = [ct.c_void_p]*5 + [ct.c_int]*2
+        self.layer.restype = None
+        self.head = lib.lonk_dot_v1
+        self.head.argtypes = lib.lonk_mv.argtypes
+        self.head.restype = None
+        super().__init__(engine, mem, capacity, prealloc=False)
+        self.keep = []
+        self.layers = []
+        self.length = 0
+        if (self.cf['d'], self.cf['h'], self.cf['kv_h'], self.cf['capas']) != (576,8,4,11):
+            raise ValueError("Unsupported decoder")
+        if not 0 < capacity <= 64 or not 0 < len(mem) <= 64:
+            raise ValueError("Unsupported length")
+        self.cache = np.empty((11, capacity, 576), np.float32)
+
+        def ptr(array, shape, dtype=np.float32):
+            if (array.shape != shape or array.dtype != dtype or
+                    not array.flags.c_contiguous or not array.flags.aligned):
+                raise ValueError("Unexpected tensor layout")
+            self.keep.append(array)
+            return array.ctypes.data
+
+        def weight(name, n, k):
+            w = self.p[name+'.weight']
+            if not isinstance(w, engine.Wq8):
+                raise ValueError("INT8 weights required")
+            return [ptr(w._q, (n,k), np.int8), ptr(w._s, (n,))]
+
+        self.embedding = weight('ea', 5636, 576)
+        self.rope = [ptr(t, (capacity, 36)) for t in self.tables]
+        for i in range(11):
+            prefix = f'dec.{i}.'
+            args = [ptr(self.p[prefix+f'n{j}.weight'], (576,)) for j in (1,2,3)]
+            for name in ('sa.q','sa.kv','sa.o','ca.q','ca.o','ff.gate','ff.up','ff.down'):
+                n = 1536 if name in ('ff.gate','ff.up') else 576
+                k = 1536 if name == 'ff.down' else 576
+                args.extend(weight(prefix+name, n, k))
+                args.append(ptr(self.p[prefix+name+'.bias'], (n,)))
+            args.append(ptr(self.cross[prefix+'ca'], (len(mem),576)))
+            self.layers.append(((ct.c_void_p*28)(*args), self.cache[i].ctypes.data))
+
+    def step(self, ids):
+        pos = len(ids)-1
+        if not 0 <= pos < self.capacity or (pos and pos != self.length):
+            raise ValueError("Non-sequential prefix")
+        token = ids[-1]
+        if not isinstance(token, (int, np.integer)) or not 0 <= token < 5636:
+            raise ValueError("Invalid token")
+        x = self.p["ea.weight"][[int(token)]]
+        xp = x.ctypes.data
+        cos, sin = (p + pos*36*4 for p in self.rope)
+        for args, cache in self.layers:
+            self.layer(args, xp, cache, cos, sin, pos, len(self.mem))
+        self.length = pos+1
+        y = self.e._rms(self.p, 'na', x)
+        out = np.empty(5636, np.float32)
+        self.head(y.ctypes.data, *self.embedding, out.ctypes.data, 5636, 576)
+        return out

@@ -1,12 +1,13 @@
 """Paired logits and text comparison on independent Spanish examples."""
 import json
+import sys
 import numpy as np
 import IA_A as e
-from cpu_lab import Decoder, Kernel
+from cpu_lab import Decoder, Kernel, NativeDecoder
 from run_cpu import encode, emit
 
 
-def evaluate():
+def evaluate(native=False):
     c = e.cargar()
     unpack = e._unpack
     assert unpack and e.RAM_BAJO and not e._fast
@@ -14,15 +15,20 @@ def evaluate():
         pairs = json.load(f)
     engines = {'numpy': None, 'w8': None, 'fused': Kernel('fused'), 'int8': Kernel('int8')}
     assert engines['int8'].isa
+    cases = [('numpy', False), ('w8', False), ('fused', False), ('int8', False),
+             ('w8', True), ('fused', True), ('int8', True)]
+    if native:
+        engines['native'] = engines['fused']
+        cases = [('numpy', False), ('native', True)]
     for index, (question, target) in enumerate(pairs):
         words = e.corregir(e.qtok(question))
         labels = c['ta'].codificar(e.qtok(target)) + [2]
-        for mode, cache in [('numpy', False), ('w8', False), ('fused', False),
-                            ('int8', False), ('w8', True), ('fused', True), ('int8', True)]:
+        for mode, cache in cases:
             e._unpack = None if mode == 'numpy' else unpack
             e._kernel = engines[mode]
             mem = encode(words)
-            dec = Decoder(e, mem, e.MAXGEN) if cache else None
+            cls = NativeDecoder if mode == "native" else Decoder
+            dec = cls(e, mem, e.MAXGEN) if cache else None
             prefix, logits = [1], []
             for tok in labels:
                 z = dec.step(prefix) if cache else e.decodificar(mem, prefix)
@@ -47,4 +53,4 @@ def evaluate():
 
 
 if __name__ == '__main__':
-    evaluate()
+    evaluate("--native" in sys.argv)

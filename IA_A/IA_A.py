@@ -266,12 +266,12 @@ def _rms(P, n, x):
 
 _kernel = None
 _fast = False
-if RAM_BAJO and _unpack is not None and os.environ.get("IA_A_CPU") == "fused":
+if RAM_BAJO and _unpack is not None and os.environ.get("IA_A_CPU") in ("fused", "native"):
     try:
         if __package__:
-            from .cpu_lab import Kernel, Decoder
+            from .cpu_lab import Kernel
         else:
-            from cpu_lab import Kernel, Decoder
+            from cpu_lab import Kernel
         candidate = Kernel("fused")
         if candidate.isa:
             _kernel, _fast = candidate, True
@@ -696,8 +696,17 @@ ACKS = ["¡Buena respuesta, gracias por contarme!", "Interesante lo tuyo. Apunta
 
 # ======================= generacion con muestreo y deliberacion =======================
 def _new_decoder(words, capacity):
+    if __package__:
+        from .cpu_lab import Decoder, NativeDecoder
+    else:
+        from cpu_lab import Decoder, NativeDecoder
     c = cargar()
     mem = codificar(c["tq"].codificar(words)[:MAXQ] or [3])
+    if os.environ.get("IA_A_CPU") == "native":
+        try:
+            return NativeDecoder(sys.modules[__name__], mem, capacity)
+        except (AttributeError, ValueError):
+            pass
     return Decoder(sys.modules[__name__], mem, capacity)
 
 
